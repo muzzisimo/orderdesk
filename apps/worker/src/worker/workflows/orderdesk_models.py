@@ -1,5 +1,3 @@
-from typing import Any
-
 import pydantic
 
 
@@ -28,8 +26,9 @@ class OrderForm(pydantic.BaseModel):
 
 
 class OrderTriageInput(pydantic.BaseModel):
+    mode: str = "single"
     message_id: str | None = None
-    graph_event: dict[str, Any] | None = None
+    max_messages: int = 10
     dry_run: bool = True
 
 

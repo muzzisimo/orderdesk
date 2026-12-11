@@ -197,10 +197,9 @@ async def test_workflow_valid_order(temporal_env, monkeypatch):
             execution_timeout=WORKFLOW_EXECUTION_TIMEOUT,
         )
         result = await asyncio.wait_for(handle.result(), timeout=15)
-        assert result["structuredContent"]["valid"] is True
-        assert result["structuredContent"]["license_params"][
-            "serial_number"
-        ].startswith("SpzM")
+        orders = result["structuredContent"]["orders"]
+        assert orders[0]["valid"] is True
+        assert orders[0]["license_params"]["serial_number"].startswith("SpzM")
 
 
 async def test_workflow_invalid_order(temporal_env):
@@ -223,10 +222,18 @@ async def test_workflow_invalid_order(temporal_env):
     async def fake_parse(pdf_text: str) -> OrderForm:
         return make_order(mac_addresses=[], cpu_id_raw="mac invariato")
 
+    @workflows.activity(name="load-serial-registry")
+    async def fake_load() -> dict:
+        return {}
+
+    @workflows.activity(name="save-serial-registry")
+    async def fake_save(registry: dict) -> None:
+        pass
+
     async with create_test_worker(
         temporal_env,
         workflows=[OrderDeskTriageWorkflow],
-        activities=[fake_fetch, fake_extract, fake_parse],
+        activities=[fake_fetch, fake_extract, fake_parse, fake_load, fake_save],
     ):
         handle = await temporal_env.client.start_workflow(
             "orderdesk-triage",
@@ -236,6 +243,72 @@ async def test_workflow_invalid_order(temporal_env):
             execution_timeout=WORKFLOW_EXECUTION_TIMEOUT,
         )
         result = await asyncio.wait_for(handle.result(), timeout=15)
-        assert result["structuredContent"]["valid"] is False
-        assert any("MAC" in e for e in result["structuredContent"]["errors"])
-        assert result["structuredContent"]["license_params"] is None
+        orders = result["structuredContent"]["orders"]
+        assert orders[0]["valid"] is False
+        assert any("MAC" in e for e in orders[0]["errors"])
+        assert orders[0]["license_params"] is None
+
+
+async def test_workflow_poll_mode_skips_processed(temporal_env):
+    import mistralai.workflows as workflows
+
+    @workflows.activity(name="list-recent-messages")
+    async def fake_list(max_messages: int) -> list[dict]:
+        return [
+            {"message_id": "done-1", "from": "a@b.c", "subject": "gia processato"},
+            {"message_id": "new-1", "from": "x@y.z", "subject": "nuovo ordine"},
+        ]
+
+    @workflows.activity(name="fetch-order-email")
+    async def fake_fetch(message_id: str) -> dict:
+        return {
+            "message_id": message_id,
+            "from": "x@y.z",
+            "subject": "nuovo ordine",
+            "pdf_b64": "ZmFrZQ==",
+        }
+
+    @workflows.activity(name="extract-pdf-text")
+    async def fake_extract(pdf_b64: str) -> str:
+        return "PDF text"
+
+    @workflows.activity(name="parse-order-form")
+    async def fake_parse(pdf_text: str) -> OrderForm:
+        return make_order()
+
+    @workflows.activity(name="load-serial-registry")
+    async def fake_load() -> dict:
+        return {"processed_message_ids": ["done-1"]}
+
+    saved: dict = {}
+
+    @workflows.activity(name="save-serial-registry")
+    async def fake_save(registry: dict) -> None:
+        saved.update(registry)
+
+    async with create_test_worker(
+        temporal_env,
+        workflows=[OrderDeskTriageWorkflow],
+        activities=[
+            fake_list,
+            fake_fetch,
+            fake_extract,
+            fake_parse,
+            fake_load,
+            fake_save,
+        ],
+    ):
+        handle = await temporal_env.client.start_workflow(
+            "orderdesk-triage",
+            {"mode": "poll", "max_messages": 10, "dry_run": False},
+            id="test-poll-mode",
+            task_queue="test-task-queue",
+            execution_timeout=WORKFLOW_EXECUTION_TIMEOUT,
+        )
+        result = await asyncio.wait_for(handle.result(), timeout=15)
+        orders = result["structuredContent"]["orders"]
+        assert len(orders) == 1
+        assert orders[0]["message_id"] == "new-1"
+        assert orders[0]["valid"] is True
+        assert "new-1" in saved["processed_message_ids"]
+        assert "done-1" in saved["processed_message_ids"]
